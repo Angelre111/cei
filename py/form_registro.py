@@ -1773,21 +1773,24 @@ def asignar_estudiante():
 @app.route('/api/matricula', methods=['GET'])
 @require_auth
 def obtener_matricula():
-    """Obtiene estudiantes asignados. Evita N+1 con una estrategia de 3 queries máximo:
-    1) asignaciones + hijos + secciones (un único SELECT con JOINs seguros)
-    2) batch de representantes por IDs únicos
-    3) ensamblado en Python
+    """Obtiene estudiantes asignados y sin asignar. Evita N+1 con una estrategia de batching:
+    1) asignaciones + hijos + secciones (JOINs para asignados)
+    2) consulta de hijos no asignados (cuando no se especifica seccion_id)
+    3) batch de representantes por IDs únicos
+    4) ensamblado en Python
     Acepta ?seccion_id=<uuid> para filtrar por aula (panel de promoción).
     """
     try:
         seccion_id_filtro = request.args.get('seccion_id')
 
-        # ── Query 1: asignaciones con hijo y sección (JOINs sin alias FK problemáticos) ─
+        # ── Query 1: asignaciones con hijo y sección ──────────────────────────────
         select_fields = (
             "id, hijo_id, seccion_id, "
-            "hijos(nombre, apellidos, cedula_escolar, representante_id), "
+            "hijos(nombre, apellidos, cedula_escolar, representante_id, estado_alumno), "
             "secciones(nivel, letra, periodo_id)"
         )
+
+        hijos_unassigned = []
 
         if seccion_id_filtro:
             res = supabase.table("asignaciones_estudiantes") \
@@ -1795,6 +1798,7 @@ def obtener_matricula():
                 .eq("estado", "cursando") \
                 .eq("seccion_id", seccion_id_filtro) \
                 .execute()
+            asignaciones = res.data or []
         else:
             periodo_actual_id = _obtener_periodo_inteligente()
             if periodo_actual_id:
@@ -1809,23 +1813,44 @@ def obtener_matricula():
                     .eq("estado", "cursando") \
                     .execute()
 
-        asignaciones = res.data or []
-        if not asignaciones:
+            asignaciones = res.data or []
+
+            # Buscar estudiantes en 'hijos' que NO tengan asignación activa y no estén retirados/egresados
+            assigned_hijo_ids = {
+                a["hijo_id"] for a in asignaciones if a.get("hijo_id")
+            }
+
+            try:
+                res_hijos = supabase.table("hijos") \
+                    .select("id, nombre, apellidos, cedula_escolar, representante_id, estado_alumno") \
+                    .execute()
+                hijos_all = res_hijos.data or []
+                for h in hijos_all:
+                    h_id = h.get("id")
+                    st = (h.get("estado_alumno") or "").lower()
+                    if h_id and h_id not in assigned_hijo_ids and st not in ["retirado", "egresado"]:
+                        hijos_unassigned.append(h)
+            except Exception as e_h:
+                print(f"⚠️ Error cargando estudiantes sin asignar: {e_h}")
+
+        if not asignaciones and not hijos_unassigned:
             return jsonify({'success': True, 'matricula': []}), 200
 
-        # ── Query 2: batch de representantes (una sola query para todos los IDs únicos) ─
-        rep_ids = list({
-            a["hijos"]["representante_id"]
-            for a in asignaciones
-            if a.get("hijos") and a["hijos"].get("representante_id")
-        })
+        # ── Query 2: batch de representantes (IDs únicos) ─────────────────────────
+        rep_ids = set()
+        for a in asignaciones:
+            if a.get("hijos") and a["hijos"].get("representante_id"):
+                rep_ids.add(a["hijos"]["representante_id"])
+        for h in hijos_unassigned:
+            if h.get("representante_id"):
+                rep_ids.add(h["representante_id"])
 
         rep_map = {}  # { rep_id: "Nombre Apellido" }
         if rep_ids:
             try:
                 res_reps = supabase.table("usuarios") \
                     .select("id, nombres, apellidos") \
-                    .in_("id", rep_ids) \
+                    .in_("id", list(rep_ids)) \
                     .execute()
                 for r in (res_reps.data or []):
                     nombre_rep = f"{r.get('nombres', '')} {r.get('apellidos', '')}".strip()
@@ -1833,24 +1858,24 @@ def obtener_matricula():
             except Exception as e_rep:
                 print(f"⚠️ Error cargando representantes en batch: {e_rep}")
 
-        # ── Query 3 (fallback individual solo si el batch no trajo el nombre) ─────────
-        # Esto NUNCA debería ocurrir salvo inconsistencia de datos
         def _rep_nombre(rep_id):
             if not rep_id:
                 return "Sin representante"
             if rep_id in rep_map:
                 return rep_map[rep_id]
-            return _nombre_representante(rep_id)  # última opción
+            return _nombre_representante(rep_id)
 
-        # ── Ensamblar resultados ────────────────────────────────────────────────────────
+        # ── Ensamblar resultados ──────────────────────────────────────────────────
         matricula_completa = []
+
+        # 1. Alumnos asignados
         for asig in asignaciones:
             hijo    = asig.get("hijos") or {}
             seccion = asig.get("secciones") or {}
 
             nombre_est = f"{hijo.get('nombre', '')} {hijo.get('apellidos', '')}".strip()
             if not nombre_est:
-                continue  # Registro huérfano, omitir
+                continue
 
             nivel  = seccion.get("nivel", "")
             letra  = seccion.get("letra", "")
@@ -1862,6 +1887,21 @@ def obtener_matricula():
                 "cedula":        hijo.get("cedula_escolar", "N/A"),
                 "estudiante":    nombre_est,
                 "seccion":       seccion_nombre,
+                "representante": _rep_nombre(hijo.get("representante_id")),
+            })
+
+        # 2. Alumnos sin asignar
+        for hijo in hijos_unassigned:
+            nombre_est = f"{hijo.get('nombre', '')} {hijo.get('apellidos', '')}".strip()
+            if not nombre_est:
+                continue
+
+            matricula_completa.append({
+                "id":            hijo.get("id"),  # Usamos el hijo_id como ID para que el botón de retirar/ver ficha funcione
+                "hijo_id":       hijo.get("id"),
+                "cedula":        hijo.get("cedula_escolar", "N/A"),
+                "estudiante":    nombre_est,
+                "seccion":       "Sin asignar",
                 "representante": _rep_nombre(hijo.get("representante_id")),
             })
 
@@ -1940,25 +1980,30 @@ def obtener_historial():
 def retirar_estudiante(asignacion_id):
     """Marca a un estudiante como 'retirado' y le asigna la fecha de retiro de hoy."""
     try:
-        # 1. Obtener a qué niño pertenece esta asignación
-        res_asig = supabase.table("asignaciones_estudiantes").select("hijo_id").eq("id", asignacion_id).single().execute()
-        if not res_asig.data:
-            return jsonify({'success': False, 'message': 'Asignación no encontrada.'}), 404
-            
-        hijo_id = res_asig.data['hijo_id']
-        fecha_hoy = datetime.now().strftime('%Y-%m-%d') # Fecha exacta de hoy
+        fecha_hoy = datetime.now().strftime('%Y-%m-%d')
+        hijo_id = None
 
-        # 2. Actualizar estado en la tabla asignaciones
-        supabase.table("asignaciones_estudiantes").update({"estado": "retirado"}).eq("id", asignacion_id).execute()
-        
-        # 3. ACTUALIZACIÓN CLAVE: Guardar la fecha de retiro y estado en la tabla hijos
+        # 1. Intentar obtener asignación por ID de asignaciones_estudiantes
+        try:
+            res_asig = supabase.table("asignaciones_estudiantes").select("hijo_id").eq("id", asignacion_id).execute()
+            if res_asig.data and len(res_asig.data) > 0:
+                hijo_id = res_asig.data[0]['hijo_id']
+                supabase.table("asignaciones_estudiantes").update({"estado": "retirado"}).eq("id", asignacion_id).execute()
+        except Exception as e_asig:
+            print(f"⚠️ Asignación no encontrada por ID ({asignacion_id}): {e_asig}")
+
+        # Si no se encontró en asignaciones_estudiantes, asumir que asignacion_id es el hijo_id (estudiante sin sección)
+        if not hijo_id:
+            hijo_id = asignacion_id
+
+        # 2. Actualizar estado en la tabla hijos
         supabase.table("hijos").update({
             "estado_alumno": "Retirado",
             "fecha_retiro": fecha_hoy,
-            "motivo_retiro": "Retiro procesado por la directiva" # Motivo por defecto
+            "motivo_retiro": "Retiro procesado por la directiva"
         }).eq("id", hijo_id).execute()
-        
-        return jsonify({'success': True, 'message': 'Estudiante retirado de la sección exitosamente.'}), 200
+
+        return jsonify({'success': True, 'message': 'Estudiante retirado exitosamente.'}), 200
 
     except Exception as e:
         print(f"❌ Error al retirar estudiante: {e}")
@@ -3858,6 +3903,25 @@ def generar_estadistica_mensual():
     except Exception as e:
         print(f"❌ Error en estadística: {e}")
         return jsonify({'success': False, 'message': 'Error al generar el PDF de estadística.'}), 500
+
+
+@app.route('/api/estadistica/blanca', methods=['GET'])
+def descargar_estadistica_blanca():
+    """Genera y descarga el documento de estadística mensual en blanco (MPPE) para llenar a mano."""
+    try:
+        from py.generar_estadistica_blanca import generar_estadistica_blanca
+        pdf_buf = io.BytesIO()
+        generar_estadistica_blanca(pdf_buf)
+        return send_file(
+            pdf_buf,
+            as_attachment=True,
+            download_name="Estadistica_MPPE_BLANCA.pdf",
+            mimetype='application/pdf'
+        )
+    except Exception as e:
+        print(f"❌ Error al generar estadística en blanco: {e}")
+        return jsonify({'success': False, 'message': 'Error al generar la estadística en blanco.'}), 500
+
 
 @app.route('/api/admin/estadistica/rango', methods=['POST'])
 @app.route('/api/estadistica/rango', methods=['POST'])

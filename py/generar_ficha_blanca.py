@@ -156,7 +156,7 @@ def generar_ficha_blanca():
         <font size="9" color="#475569"><b>MINISTERIO DEL PODER POPULAR PARA LA EDUCACIÓN</b></font><br/>
         <font size="11" color="#1E293B"><b>C.E.I. "LA PARAGUA"</b></font><br/>
         <font size="8" color="#64748B">MUNICIPIO ANGOSTURA DEL ORINOCO - CIUDAD BOLÍVAR - ESTADO BOLÍVAR</font><br/>
-        <font size="11.5" color="#2563EB"><b>FICHA DE INSCRIPCIÓN (PARA LLENAR A MANO)</b></font>
+        <font size="11.5" color="#2563EB"><b>FICHA DE INSCRIPCIÓN</b></font>
     </para>
     """
     p_header = Paragraph(header_text, styles['Normal'])
