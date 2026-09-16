@@ -1460,6 +1460,38 @@ def _nombre_representante(rep_id: str) -> str:
     return "Desconocido"
 
 
+def format_hora_12h(val):
+    """Convierte cadenas de tiempo como '20:00:00', '20:00', '20:00 pm', '08:00' a formato 12h estándar '8:00 PM'."""
+    if not val or val == '-':
+        return '-'
+    val_str = str(val).strip()
+    if not val_str or val_str == '-':
+        return '-'
+
+    import re
+    match = re.search(r'(\d{1,2}):(\d{2})(?::(\d{2}))?', val_str)
+    if match:
+        h = int(match.group(1))
+        m = int(match.group(2))
+
+        val_lower = val_str.lower()
+        is_pm = 'pm' in val_lower
+        is_am = 'am' in val_lower
+
+        if is_pm and h < 12:
+            h += 12
+        elif is_am and h == 12:
+            h = 0
+
+        period = "PM" if h >= 12 else "AM"
+        h_12 = h % 12
+        if h_12 == 0:
+            h_12 = 12
+        return f"{h_12}:{m:02d} {period}"
+
+    return val_str
+
+
 @app.route('/api/admin/registrar_estudiante', methods=['POST'])
 @require_auth
 def admin_registrar_estudiante():
@@ -1637,7 +1669,7 @@ def admin_registrar_estudiante():
             "medicamento_fiebre": data.get('salud_fiebre') or None,
             # Hábitos
             "come_solo":         data.get('habito_come') or None,
-            "hora_dormir":       data.get('habito_hora') or None,
+            "hora_dormir":       format_hora_12h(data.get('habito_hora')),
             "diagnostico_inicial": conducta_list,
         }
         supabase.table("inscripciones").insert(datos_inscripcion).execute()
@@ -2432,7 +2464,7 @@ def inscribir_estudiante():
             "medicamento_fiebre": datos.salud_fiebre,
 
             "come_solo": datos.habito_come,
-            "hora_dormir": datos.habito_hora if datos.habito_hora else None,
+            "hora_dormir": format_hora_12h(datos.habito_hora) if datos.habito_hora else None,
             "diagnostico_inicial": datos.conducta
         }
 
@@ -3348,7 +3380,7 @@ def obtener_ficha_estudiante(hijo_id):
             "enfermedad_cronica": inscripcion.get("enfermedad_cronica", ""),
             "medicamento_fiebre": inscripcion.get("medicamento_fiebre", ""),
             "come_solo": inscripcion.get("come_solo", ""),
-            "hora_dormir": inscripcion.get("hora_dormir", ""),
+            "hora_dormir": format_hora_12h(inscripcion.get("hora_dormir", "")),
             "diagnostico_inicial": inscripcion.get("diagnostico_inicial", [])
         }
 
@@ -3536,7 +3568,7 @@ def actualizar_ficha_estudiante(hijo_id):
             "enfermedad_cronica": data.get("enfermedad_cronica"),
             "medicamento_fiebre": data.get("medicamento_fiebre"),
             "come_solo": data.get("come_solo"),
-            "hora_dormir": data.get("hora_dormir")
+            "hora_dormir": format_hora_12h(data.get("hora_dormir")) if data.get("hora_dormir") else None
             # Omitimos diagnostico_inicial por simplicidad en esta actualización, o puedes agregarlo
         }
         
@@ -5210,7 +5242,7 @@ def descargar_ficha_inscripcion(hijo_id):
         enf_cronica = inscripcion.get('enfermedad_cronica', '-') or '-'
         med_fiebre = inscripcion.get('medicamento_fiebre', '-') or '-'
         come_solo = "Sí" if inscripcion.get('come_solo') else "No"
-        hora_dormir = inscripcion.get('hora_dormir', '-') or '-'
+        hora_dormir = format_hora_12h(inscripcion.get('hora_dormir', '-'))
         
         diag_list = inscripcion.get('diagnostico_inicial', [])
         # Manejar caso de nulo o string en vez de array
