@@ -239,7 +239,8 @@ function setupInputMasks() {
 }
 
 /**
- * Valida la edad del niño en tiempo real (debe ser entre 2 y 6 años)
+ * Valida la edad del niño en tiempo real.
+ * Permite niños de 2 a 6 años, o niños de 1 año que cumplen 2 antes de marzo del periodo escolar vigente.
  */
 function setupAgeValidation() {
     const inputFecha = document.getElementById('nuevo_nino_fecha_nacimiento');
@@ -257,27 +258,54 @@ function setupAgeValidation() {
             return;
         }
 
-        const fechaNac = new Date(value);
+        const parts = value.split('-');
+        const fechaNac = parts.length === 3 
+            ? new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2])) 
+            : new Date(value);
+
         const hoy = new Date();
-        
         let edad = hoy.getFullYear() - fechaNac.getFullYear();
         const m = hoy.getMonth() - fechaNac.getMonth();
         if (m < 0 || (m === 0 && hoy.getDate() < fechaNac.getDate())) {
             edad--;
         }
 
+        // Determinar año de corte para marzo del periodo escolar vigente
+        const yearCorte = hoy.getMonth() >= 8 ? hoy.getFullYear() + 1 : hoy.getFullYear();
+        const fechaCorteMarzo = new Date(yearCorte, 2, 31); // 31 de marzo
+
+        let edadAlCorte = fechaCorteMarzo.getFullYear() - fechaNac.getFullYear();
+        const mCorte = fechaCorteMarzo.getMonth() - fechaNac.getMonth();
+        if (mCorte < 0 || (mCorte === 0 && fechaCorteMarzo.getDate() < fechaNac.getDate())) {
+            edadAlCorte--;
+        }
+
         msgValidacion.classList.remove('opacity-0', '-translate-y-1');
         msgValidacion.classList.add('opacity-100', 'translate-y-0');
 
-        if (edad >= 2 && edad <= 6) {
+        const esValido2A6 = (edad >= 2 && edad <= 6);
+        const esValido1AnoCumpleAntesMarzo = (edad === 1 && edadAlCorte >= 2);
+
+        if (esValido2A6) {
             msgValidacion.innerText = `✅ Edad permitida: ${edad} años`;
             msgValidacion.className = "text-[10px] font-bold mt-1 ml-1 transition-all duration-300 opacity-100 translate-y-0 text-emerald-500";
             inputFecha.classList.remove('border-gray-100', 'border-red-400', 'focus:ring-red-100');
             inputFecha.classList.add('border-emerald-400', 'focus:ring-emerald-100');
             if (btnSubmit) btnSubmit.disabled = false;
+        } else if (esValido1AnoCumpleAntesMarzo) {
+            msgValidacion.innerText = `✅ Edad permitida: 1 año (Cumple 2 antes de marzo)`;
+            msgValidacion.className = "text-[10px] font-bold mt-1 ml-1 transition-all duration-300 opacity-100 translate-y-0 text-emerald-500";
+            inputFecha.classList.remove('border-gray-100', 'border-red-400', 'focus:ring-red-100');
+            inputFecha.classList.add('border-emerald-400', 'focus:ring-emerald-100');
+            if (btnSubmit) btnSubmit.disabled = false;
         } else {
-            const motivo = edad < 2 ? "(Mínimo 2 años)" : "(Máximo 6 años)";
-            msgValidacion.innerText = `❌ Edad no permitida: ${edad} años ${motivo}`;
+            let motivo = "(Máximo 6 años)";
+            if (edad < 1) {
+                motivo = "(Mínimo 1 año)";
+            } else if (edad === 1 && !esValido1AnoCumpleAntesMarzo) {
+                motivo = "(Debe cumplir 2 años antes de marzo)";
+            }
+            msgValidacion.innerText = `❌ Edad no permitida: ${edad} ${edad === 1 ? 'año' : 'años'} ${motivo}`;
             msgValidacion.className = "text-[10px] font-bold mt-1 ml-1 transition-all duration-300 opacity-100 translate-y-0 text-red-500";
             inputFecha.classList.remove('border-gray-100', 'border-emerald-400', 'focus:ring-emerald-100');
             inputFecha.classList.add('border-red-400', 'focus:ring-red-100');
