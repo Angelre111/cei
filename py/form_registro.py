@@ -45,7 +45,7 @@ from supabase import create_client, Client, ClientOptions
 # --- IMPORTACIONES NUEVAS PARA REPORTLAB ---
 from reportlab.lib.pagesizes import letter, portrait
 from reportlab.lib import colors
-from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, Image
+from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, Image, PageBreak
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import inch
 
@@ -4920,287 +4920,362 @@ def eliminar_recomendacion(recomendacion_id):
 # MÓDULO: DESCARGA DE BOLETINES EN WORD
 # =======================================================
 
+def _construir_elementos_boletin(hijo_id, momento):
+    """Construye la lista de elementos ReportLab para el boletín de un estudiante.
+    Retorna (elements, nombre_alumno, error_response) donde error_response es None si todo salió bien.
+    """
+    # 1. Obtener datos del estudiante y el representante
+    res_hijo = supabase.table("hijos").select("nombre, apellidos, cedula_escolar, representante_id, fecha_nacimiento").eq("id", hijo_id).single().execute()
+
+    if not res_hijo.data:
+        return None, None, (jsonify({'success': False, 'message': 'Estudiante no encontrado'}), 404)
+
+    hijo = res_hijo.data
+    nombre_alumno = f"{hijo.get('nombre', '')} {hijo.get('apellidos', '')}".strip()
+    cedula = hijo.get('cedula_escolar', 'S/N')
+
+    # --- Procesar Fecha de Nacimiento y Edad ---
+    f_nac_raw = hijo.get('fecha_nacimiento')
+    fecha_nac_formateada = ""
+    edad_valor = ""
+
+    if f_nac_raw:
+        try:
+            fecha_dt = datetime.strptime(f_nac_raw, "%Y-%m-%d").date()
+            fecha_nac_formateada = fecha_dt.strftime("%d/%m/%Y")
+            hoy = date.today()
+            edad_valor = hoy.year - fecha_dt.year - ((hoy.month, hoy.day) < (fecha_dt.month, fecha_dt.day))
+        except Exception as e:
+            print(f"⚠️ Error procesando fecha del alumno {hijo_id}: {e}")
+
+    # Obtener datos del representante desde la tabla 'inscripciones'
+    representante_nombre = "Desconocido"
+    res_insc = supabase.table("inscripciones") \
+        .select("nombre_madre, nombre_padre") \
+        .eq("hijo_id", hijo_id) \
+        .order("created_at", desc=True) \
+        .limit(1) \
+        .execute()
+    if res_insc.data:
+        insc = res_insc.data[0]
+        nombre_madre = (insc.get('nombre_madre') or '').strip()
+        nombre_padre = (insc.get('nombre_padre') or '').strip()
+        if nombre_madre:
+            representante_nombre = nombre_madre
+        elif nombre_padre:
+            representante_nombre = nombre_padre
+
+    # Fallback a 'usuarios' si no hay nombre en 'inscripciones'
+    if representante_nombre == "Desconocido" and hijo.get('representante_id'):
+        res_rep = supabase.table("usuarios").select("nombres, apellidos").eq("id", hijo['representante_id']).limit(1).execute()
+        if res_rep.data:
+            nombre_u = f"{res_rep.data[0].get('nombres', '')} {res_rep.data[0].get('apellidos', '')}".strip()
+            if nombre_u:
+                representante_nombre = nombre_u
+
+    # 2. Buscar la sección del estudiante
+    res_asig = supabase.table("asignaciones_estudiantes") \
+        .select("seccion_id, secciones(nivel, letra)") \
+        .eq("hijo_id", hijo_id).eq("estado", "cursando").execute()
+
+    if not res_asig.data:
+        return None, None, (jsonify({'success': False, 'message': 'El estudiante no está matriculado en ninguna sección activa'}), 404)
+
+    seccion_id = res_asig.data[0]['seccion_id']
+    secciones_data = res_asig.data[0].get('secciones', {})
+    grupo_estudiante = secciones_data.get('nivel', '')
+    seccion_estudiante = secciones_data.get('letra', '')
+
+    # Buscar las docentes asignadas a esta sección
+    docentes_nombres = []
+    res_doc_sec = supabase.table("docentes_secciones").select("usuarios(nombres, apellidos)").eq("seccion_id", seccion_id).execute()
+    if res_doc_sec.data:
+        for d in res_doc_sec.data:
+            u = d.get('usuarios')
+            if u:
+                docentes_nombres.append(f"{u.get('nombres', '')} {u.get('apellidos', '')}".strip())
+    docentes_str = ", ".join(docentes_nombres) if docentes_nombres else "Sin asignar"
+
+    # 3. Obtener el boletín específico y su recomendación
+    res_boletin = supabase.table("boletines") \
+        .select("id, recomendaciones_docente") \
+        .eq("hijo_id", hijo_id).eq("momento_pedagogico", str(momento)).execute()
+
+    recomendacion = ""
+    boletin_id = None
+    if res_boletin.data:
+        boletin_id = res_boletin.data[0]['id']
+        recomendacion = res_boletin.data[0].get('recomendaciones_docente', '')
+
+    # 4. Obtener indicadores logrados mediante JOIN
+    ind_formacion = []
+    ind_ambiente = []
+    ind_comunicacion = []
+
+    if boletin_id:
+        res_ind = supabase.table("boletines_indicadores") \
+            .select("indicadores(area_aprendizaje, descripcion)") \
+            .eq("boletin_id", boletin_id).execute()
+
+        if res_ind.data:
+            for item in res_ind.data:
+                ind_data = item.get('indicadores')
+                if ind_data:
+                    area = ind_data.get('area_aprendizaje', '').lower()
+                    desc = ind_data.get('descripcion', '')
+
+                    if 'personal' in area or 'social' in area or 'formación' in area:
+                        ind_formacion.append(desc)
+                    elif 'ambiente' in area or 'entorno' in area:
+                        ind_ambiente.append(desc)
+                    elif 'comunicación' in area or 'representación' in area or 'lenguaje' in area:
+                        ind_comunicacion.append(desc)
+
+    # 5. Construir elementos ReportLab
+    elements = []
+    styles = getSampleStyleSheet()
+
+    section_title_style = ParagraphStyle(
+        name='SectionTitle', fontName='Helvetica-Bold', fontSize=10.5,
+        textColor=colors.HexColor("#0F172A"), spaceBefore=8, spaceAfter=4,
+        borderPadding=3.5, backColor=colors.HexColor("#E2E8F0")
+    )
+    area_desc_style = ParagraphStyle(
+        name='AreaDesc', fontName='Helvetica-Oblique', fontSize=8.5,
+        textColor=colors.HexColor("#475569"), spaceAfter=4, leading=11
+    )
+    bullet_style = ParagraphStyle(
+        name='PremiumBullet', fontName='Helvetica', fontSize=9.5,
+        textColor=colors.HexColor("#1E293B"), leftIndent=15, firstLineIndent=-10,
+        spaceBefore=1.5, spaceAfter=3, leading=12
+    )
+    recom_style = ParagraphStyle(
+        name='Recomendacion', fontName='Helvetica', fontSize=9.5,
+        textColor=colors.HexColor("#1E3A8A"), leading=13
+    )
+
+    # --- ENCABEZADO CON LOGO ---
+    logo_path = os.path.join(os.path.dirname(__file__), '..', 'img', 'cei.png')
+    if os.path.exists(logo_path):
+        logo = Image(logo_path, width=1.05*inch, height=1.05*inch)
+    else:
+        logo = Paragraph("")
+
+    momento_nombres = {"1": "PRIMER", "2": "SEGUNDO", "3": "TERCER"}
+    momento_texto = momento_nombres.get(str(momento), "")
+
+    header_text = f"""
+    <para align="center">
+        <font size="9" color="#475569"><b>MINISTERIO DEL PODER POPULAR PARA LA EDUCACIÓN</b></font><br/>
+        <font size="11" color="#1E293B"><b>C.E.I. "LA PARAGUA"</b></font><br/>
+        <font size="8" color="#64748B">MUNICIPIO ANGOSTURA DEL ORINOCO - CIUDAD BOLÍVAR - ESTADO BOLÍVAR</font><br/>
+        <font size="11.5" color="#2563EB"><b>AVANCES DEL {momento_texto} MOMENTO PEDAGÓGICO</b></font>
+    </para>
+    """
+    p_header = Paragraph(header_text, styles['Normal'])
+
+    t_header = Table([[logo, p_header, ""]], colWidths=[80, 392, 80])
+    t_header.setStyle(TableStyle([
+        ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
+        ('ALIGN', (1,0), (1,0), 'CENTER'),
+    ]))
+    elements.append(t_header)
+    elements.append(Spacer(1, 10))
+
+    # --- TARJETA DE DATOS DEL ALUMNO ---
+    meta_data = [
+        ["Alumno (a):", nombre_alumno, "Cédula:", cedula],
+        ["Fecha Nac.:", fecha_nac_formateada, "Edad:", f"{edad_valor} años"],
+        ["Docente(s):", docentes_str, "Representante:", representante_nombre],
+        ["Grupo/Nivel:", grupo_estudiante, "Sección:", f'"{seccion_estudiante}"']
+    ]
+    meta_table = Table(meta_data, colWidths=[70, 216, 70, 196])
+    meta_table.setStyle(TableStyle([
+        ('FONTNAME', (0,0), (-1,-1), 'Helvetica'),
+        ('FONTSIZE', (0,0), (-1,-1), 8.5),
+        ('FONTNAME', (0,0), (0,-1), 'Helvetica-Bold'),
+        ('FONTNAME', (2,0), (2,-1), 'Helvetica-Bold'),
+        ('TEXTCOLOR', (0,0), (-1,-1), colors.HexColor("#334155")),
+        ('TEXTCOLOR', (1,0), (1,-1), colors.HexColor("#0F172A")),
+        ('TEXTCOLOR', (3,0), (3,-1), colors.HexColor("#0F172A")),
+        ('BACKGROUND', (0,0), (-1,-1), colors.HexColor("#F8FAFC")),
+        ('BOX', (0,0), (-1,-1), 1, colors.HexColor("#E2E8F0")),
+        ('INNERGRID', (0,0), (-1,-1), 0.5, colors.HexColor("#E2E8F0")),
+        ('BOTTOMPADDING', (0,0), (-1,-1), 5),
+        ('TOPPADDING', (0,0), (-1,-1), 5),
+        ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
+    ]))
+    elements.append(meta_table)
+    elements.append(Spacer(1, 10))
+
+    # --- ÁREAS DE APRENDIZAJE ---
+    elements.append(Paragraph("ÁREAS DE APRENDIZAJE:", ParagraphStyle(
+        name='AreaTitle', fontName='Helvetica-Bold', fontSize=11, textColor=colors.HexColor("#1E293B"), spaceAfter=6
+    )))
+
+    # 3.1 Formación Personal y Social
+    elements.append(Paragraph("Formación Personal y Social", section_title_style))
+    elements.append(Paragraph("Se refiere a la capacidad del niño de identificarse como persona única, valiosa con características propias, con derecho a un nombre, una familia, una nacionalidad, que reconozcan al sexo al que pertenecen precisando los aspectos comunes y diferentes. Implica la aceptación y aprecio de sí mismo y sus capacidades de resolver conflictos y acuerdos.", area_desc_style))
+    if not ind_formacion:
+        elements.append(Paragraph("• En proceso de desarrollo para este momento.", bullet_style))
+    for ind in ind_formacion:
+        elements.append(Paragraph(f"• {ind}", bullet_style))
+
+    # 3.2 Relación entre los componentes del Ambiente
+    elements.append(Paragraph("Relación entre los Componentes del Ambiente", section_title_style))
+    elements.append(Paragraph("Se refiere a la relación entre el niño y las experiencias de aprendizaje con el medio físico y natural que lo rodea. Supone el descubrimiento de interesantes universos para observar y explorar, a través de acciones que lo conlleven al conocimiento y establecimiento de relaciones espaciales y entre objetos y así generar procesos que lo lleven a noción de número, el cuidado y conservación del entorno natural.", area_desc_style))
+    if not ind_ambiente:
+        elements.append(Paragraph("• En proceso de desarrollo para este momento.", bullet_style))
+    for ind in ind_ambiente:
+        elements.append(Paragraph(f"• {ind}", bullet_style))
+
+    # 3.3 Comunicación y Representación
+    elements.append(Paragraph("Comunicación y Representación", section_title_style))
+    elements.append(Paragraph("Se contempla como mediadora de las demás, es la forma de comunicación que sirven de nexo entre el mundo interior y el exterior del individuo, en ella se articula la comprensión y utilización y las otras formas de representación para canalizar los sentimientos y emociones de los niños con el propósito de convertirlo en una fuente de disfrute, también propicia aprender a comunicarse en contextos múltiples y así establecer relaciones sociales.", area_desc_style))
+    if not ind_comunicacion:
+        elements.append(Paragraph("• En proceso de desarrollo para este momento.", bullet_style))
+    for ind in ind_comunicacion:
+        elements.append(Paragraph(f"• {ind}", bullet_style))
+
+    elements.append(Spacer(1, 12))
+
+    # --- RECOMENDACIONES DEL DOCENTE ---
+    elements.append(Paragraph("Recomendaciones de la Docente:", section_title_style))
+    recom_text = recomendacion if recomendacion.strip() else "Sin recomendaciones registradas para este momento."
+
+    t_recom = Table([[Paragraph(recom_text, recom_style)]], colWidths=[545])
+    t_recom.hAlign = 'CENTER'
+    t_recom.setStyle(TableStyle([
+        ('BACKGROUND', (0,0), (-1,-1), colors.HexColor("#DBEAFE")),
+        ('BOX', (0,0), (-1,-1), 1, colors.HexColor("#BFDBFE")),
+        ('PADDING', (0,0), (-1,-1), 10),
+        ('VALIGN', (0,0), (-1,-1), 'MIDDLE')
+    ]))
+    elements.append(t_recom)
+    elements.append(Spacer(1, 30))
+
+    # --- FIRMAS ---
+    firmas_data = [
+        ["___________________________", "___________________________", "___________________________"],
+        ["Director(a)", "Sello", "Docente"]
+    ]
+    t_firmas = Table(firmas_data, colWidths=[184, 184, 184])
+    t_firmas.setStyle(TableStyle([
+        ('ALIGN', (0,0), (-1,-1), 'CENTER'),
+        ('FONTNAME', (0,0), (-1,-1), 'Helvetica-Bold'),
+        ('FONTSIZE', (0,0), (-1,-1), 9.5),
+        ('TEXTCOLOR', (0,0), (-1,-1), colors.HexColor("#475569")),
+        ('TOPPADDING', (0,1), (-1,1), 4),
+    ]))
+    elements.append(t_firmas)
+
+    return elements, nombre_alumno, None
+
+
 @app.route('/api/boletines/descargar/<hijo_id>/<momento>', methods=['GET'])
 @require_auth
 def descargar_boletin(hijo_id, momento):
-    """Genera y descarga el boletín de evaluación en formato Word (.docx)."""
+    """Genera y descarga el boletín de evaluación en formato PDF."""
     try:
-        # 1. Obtener datos del estudiante y el representante
-        res_hijo = supabase.table("hijos").select("nombre, apellidos, cedula_escolar, representante_id, fecha_nacimiento").eq("id", hijo_id).single().execute()
-        
-        if not res_hijo.data:
-            return jsonify({'success': False, 'message': 'Estudiante no encontrado'}), 404
-            
-        hijo = res_hijo.data
-        nombre_alumno = f"{hijo.get('nombre', '')} {hijo.get('apellidos', '')}".strip()
-        cedula = hijo.get('cedula_escolar', 'S/N')
+        elements, nombre_alumno, err = _construir_elementos_boletin(hijo_id, momento)
+        if err:
+            return err
 
-        # --- Procesar Fecha de Nacimiento y Edad ---
-        f_nac_raw = hijo.get('fecha_nacimiento')
-        fecha_nac_formateada = ""
-        edad_valor = ""
-        
-        if f_nac_raw:
-            try:
-                # Convertir de string ISO (YYYY-MM-DD) a objeto date
-                fecha_dt = datetime.strptime(f_nac_raw, "%Y-%m-%d").date()
-                fecha_nac_formateada = fecha_dt.strftime("%d/%m/%Y")
-                
-                # Calcular edad exacta
-                hoy = date.today()
-                edad_valor = hoy.year - fecha_dt.year - ((hoy.month, hoy.day) < (fecha_dt.month, fecha_dt.day))
-            except Exception as e:
-                print(f"⚠️ Error procesando fecha del alumno {hijo_id}: {e}")
-
-        
-        # Obtener datos del representante desde la tabla 'inscripciones'
-        representante_nombre = "Desconocido"
-        res_insc = supabase.table("inscripciones") \
-            .select("nombre_madre, nombre_padre") \
-            .eq("hijo_id", hijo_id) \
-            .order("created_at", desc=True) \
-            .limit(1) \
-            .execute()
-        if res_insc.data:
-            insc = res_insc.data[0]
-            nombre_madre = (insc.get('nombre_madre') or '').strip()
-            nombre_padre = (insc.get('nombre_padre') or '').strip()
-            if nombre_madre:
-                representante_nombre = nombre_madre
-            elif nombre_padre:
-                representante_nombre = nombre_padre
-
-        # Fallback a 'usuarios' si no hay nombre en 'inscripciones'
-        if representante_nombre == "Desconocido" and hijo.get('representante_id'):
-            res_rep = supabase.table("usuarios").select("nombres, apellidos").eq("id", hijo['representante_id']).limit(1).execute()
-            if res_rep.data:
-                nombre_u = f"{res_rep.data[0].get('nombres', '')} {res_rep.data[0].get('apellidos', '')}".strip()
-                if nombre_u:
-                    representante_nombre = nombre_u
-
-        # 2. Buscar la sección del estudiante
-        res_asig = supabase.table("asignaciones_estudiantes") \
-            .select("seccion_id, secciones(nivel, letra)") \
-            .eq("hijo_id", hijo_id).eq("estado", "cursando").execute()
-            
-        if not res_asig.data:
-            return jsonify({'success': False, 'message': 'El estudiante no está matriculado en ninguna sección activa'}), 404
-            
-        seccion_id = res_asig.data[0]['seccion_id']
-        secciones_data = res_asig.data[0].get('secciones', {})
-        grupo_estudiante = secciones_data.get('nivel', '')
-        seccion_estudiante = secciones_data.get('letra', '')
-        seccion_nombre = f"{grupo_estudiante} - {seccion_estudiante}".strip() if secciones_data else "Desconocida"
-
-        # Buscar las docentes asignadas a esta sección
-        docentes_nombres = []
-        res_doc_sec = supabase.table("docentes_secciones").select("usuarios(nombres, apellidos)").eq("seccion_id", seccion_id).execute()
-        if res_doc_sec.data:
-            for d in res_doc_sec.data:
-                u = d.get('usuarios')
-                if u:
-                    docentes_nombres.append(f"{u.get('nombres', '')} {u.get('apellidos', '')}".strip())
-        docentes_str = ", ".join(docentes_nombres) if docentes_nombres else "Sin asignar"
-
-        # 3. Obtener el boletín específico y su recomendación
-        res_boletin = supabase.table("boletines") \
-            .select("id, recomendaciones_docente") \
-            .eq("hijo_id", hijo_id).eq("momento_pedagogico", str(momento)).execute()
-            
-        recomendacion = ""
-        boletin_id = None
-        if res_boletin.data:
-            boletin_id = res_boletin.data[0]['id']
-            recomendacion = res_boletin.data[0].get('recomendaciones_docente', '')
-
-        # 4. Obtener indicadores logrados mediante JOIN
-        ind_formacion = []
-        ind_ambiente = []
-        ind_comunicacion = []
-        
-        if boletin_id:
-            res_ind = supabase.table("boletines_indicadores") \
-                .select("indicadores(area_aprendizaje, descripcion)") \
-                .eq("boletin_id", boletin_id).execute()
-                
-            if res_ind.data:
-                for item in res_ind.data:
-                    ind_data = item.get('indicadores')
-                    if ind_data:
-                        area = ind_data.get('area_aprendizaje', '').lower()
-                        desc = ind_data.get('descripcion', '')
-                        
-                        # Clasificación dinámica basada en palabras clave
-                        if 'personal' in area or 'social' in area or 'formación' in area:
-                            ind_formacion.append(desc)
-                        elif 'ambiente' in area or 'entorno' in area:
-                            ind_ambiente.append(desc)
-                        elif 'comunicación' in area or 'representación' in area or 'lenguaje' in area:
-                            ind_comunicacion.append(desc)
-
-        # =========================================================
-        # 5. GENERACIÓN DEL BOLETÍN EN PDF (DISEÑO PREMIUM EQUILIBRADO)
-        # =========================================================
         pdf_buffer = io.BytesIO()
-        
-        # Márgenes equilibrados (30pt) para respiración visual y compresión eficiente
-        doc = SimpleDocTemplate(pdf_buffer, pagesize=portrait(letter), 
+        doc = SimpleDocTemplate(pdf_buffer, pagesize=portrait(letter),
                                 rightMargin=30, leftMargin=30, topMargin=15, bottomMargin=20)
-        elements = []
-        styles = getSampleStyleSheet()
-
-        # --- Estilos Personalizados (Punto Medio) ---
-        section_title_style = ParagraphStyle(
-            name='SectionTitle', fontName='Helvetica-Bold', fontSize=10.5, 
-            textColor=colors.HexColor("#0F172A"), spaceBefore=8, spaceAfter=4,
-            borderPadding=3.5, backColor=colors.HexColor("#E2E8F0")
-        )
-        area_desc_style = ParagraphStyle(
-            name='AreaDesc', fontName='Helvetica-Oblique', fontSize=8.5,
-            textColor=colors.HexColor("#475569"), spaceAfter=4, leading=11
-        )
-        bullet_style = ParagraphStyle(
-            name='PremiumBullet', fontName='Helvetica', fontSize=9.5,
-            textColor=colors.HexColor("#1E293B"), leftIndent=15, firstLineIndent=-10, 
-            spaceBefore=1.5, spaceAfter=3, leading=12
-        )
-        recom_style = ParagraphStyle(
-            name='Recomendacion', fontName='Helvetica', fontSize=9.5,
-            textColor=colors.HexColor("#1E3A8A"), leading=13
-        )
-
-        # --- 1. ENCABEZADO CON LOGO ---
-        logo_path = os.path.join(os.path.dirname(__file__), '..', 'img', 'cei.png')
-        if os.path.exists(logo_path):
-            logo = Image(logo_path, width=1.05*inch, height=1.05*inch)
-        else:
-            logo = Paragraph("")
-
-        momento_nombres = {"1": "PRIMER", "2": "SEGUNDO", "3": "TERCER"}
-        momento_texto = momento_nombres.get(str(momento), "")
-
-        header_text = f"""
-        <para align="center">
-            <font size="9" color="#475569"><b>MINISTERIO DEL PODER POPULAR PARA LA EDUCACIÓN</b></font><br/>
-            <font size="11" color="#1E293B"><b>C.E.I. "LA PARAGUA"</b></font><br/>
-            <font size="8" color="#64748B">MUNICIPIO ANGOSTURA DEL ORINOCO - CIUDAD BOLÍVAR - ESTADO BOLÍVAR</font><br/>
-            <font size="11.5" color="#2563EB"><b>AVANCES DEL {momento_texto} MOMENTO PEDAGÓGICO</b></font>
-        </para>
-        """
-        p_header = Paragraph(header_text, styles['Normal'])
-        
-        t_header = Table([[logo, p_header, ""]], colWidths=[80, 392, 80])
-        t_header.setStyle(TableStyle([
-            ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
-            ('ALIGN', (1,0), (1,0), 'CENTER'),
-        ]))
-        elements.append(t_header)
-        elements.append(Spacer(1, 10)) 
-
-        # --- 2. TARJETA DE DATOS DEL ALUMNO ---
-        meta_data = [
-            ["Alumno (a):", nombre_alumno, "Cédula:", cedula],
-            ["Fecha Nac.:", fecha_nac_formateada, "Edad:", f"{edad_valor} años"],
-            ["Docente(s):", docentes_str, "Representante:", representante_nombre],
-            ["Grupo/Nivel:", grupo_estudiante, "Sección:", f'"{seccion_estudiante}"']
-        ]
-        meta_table = Table(meta_data, colWidths=[70, 216, 70, 196])
-        meta_table.setStyle(TableStyle([
-            ('FONTNAME', (0,0), (-1,-1), 'Helvetica'),
-            ('FONTSIZE', (0,0), (-1,-1), 8.5),
-            ('FONTNAME', (0,0), (0,-1), 'Helvetica-Bold'), 
-            ('FONTNAME', (2,0), (2,-1), 'Helvetica-Bold'), 
-            ('TEXTCOLOR', (0,0), (-1,-1), colors.HexColor("#334155")),
-            ('TEXTCOLOR', (1,0), (1,-1), colors.HexColor("#0F172A")), 
-            ('TEXTCOLOR', (3,0), (3,-1), colors.HexColor("#0F172A")),
-            ('BACKGROUND', (0,0), (-1,-1), colors.HexColor("#F8FAFC")),
-            ('BOX', (0,0), (-1,-1), 1, colors.HexColor("#E2E8F0")),
-            ('INNERGRID', (0,0), (-1,-1), 0.5, colors.HexColor("#E2E8F0")),
-            ('BOTTOMPADDING', (0,0), (-1,-1), 5), # Un respiro mayor
-            ('TOPPADDING', (0,0), (-1,-1), 5),
-            ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
-        ]))
-        elements.append(meta_table)
-        elements.append(Spacer(1, 10))
-
-        # --- 3. ÁREAS DE APRENDIZAJE ---
-        elements.append(Paragraph("ÁREAS DE APRENDIZAJE:", ParagraphStyle(
-            name='AreaTitle', fontName='Helvetica-Bold', fontSize=11, textColor=colors.HexColor("#1E293B"), spaceAfter=6
-        )))
-
-        # 3.1 Formación Personal y Social
-        elements.append(Paragraph("Formación Personal y Social", section_title_style))
-        elements.append(Paragraph("Se refiere a la capacidad del niño de identificarse como persona única, valiosa con características propias, con derecho a un nombre, una familia, una nacionalidad, que reconozcan al sexo al que pertenecen precisando los aspectos comunes y diferentes. Implica la aceptación y aprecio de sí mismo y sus capacidades de resolver conflictos y acuerdos.", area_desc_style))
-        if not ind_formacion:
-            elements.append(Paragraph("• En proceso de desarrollo para este momento.", bullet_style))
-        for ind in ind_formacion:
-            elements.append(Paragraph(f"• {ind}", bullet_style))
-
-        # 3.2 Relación entre los componentes del Ambiente
-        elements.append(Paragraph("Relación entre los Componentes del Ambiente", section_title_style))
-        elements.append(Paragraph("Se refiere a la relación entre el niño y las experiencias de aprendizaje con el medio físico y natural que lo rodea. Supone el descubrimiento de interesantes universos para observar y explorar, a través de acciones que lo conlleven al conocimiento y establecimiento de relaciones espaciales y entre objetos y así generar procesos que lo lleven a noción de número, el cuidado y conservación del entorno natural.", area_desc_style))
-        if not ind_ambiente:
-            elements.append(Paragraph("• En proceso de desarrollo para este momento.", bullet_style))
-        for ind in ind_ambiente:
-            elements.append(Paragraph(f"• {ind}", bullet_style))
-
-        # 3.3 Comunicación y Representación
-        elements.append(Paragraph("Comunicación y Representación", section_title_style))
-        elements.append(Paragraph("Se contempla como mediadora de las demás, es la forma de comunicación que sirven de nexo entre el mundo interior y el exterior del individuo, en ella se articula la comprensión y utilización y las otras formas de representación para canalizar los sentimientos y emociones de los niños con el propósito de convertirlo en una fuente de disfrute, también propicia aprender a comunicarse en contextos múltiples y así establecer relaciones sociales.", area_desc_style))
-        if not ind_comunicacion:
-            elements.append(Paragraph("• En proceso de desarrollo para este momento.", bullet_style))
-        for ind in ind_comunicacion:
-            elements.append(Paragraph(f"• {ind}", bullet_style))
-
-        elements.append(Spacer(1, 12))
-
-        # --- 4. RECOMENDACIONES DEL DOCENTE ---
-        elements.append(Paragraph("Recomendaciones de la Docente:", section_title_style))
-        
-        recom_text = recomendacion if recomendacion.strip() else "Sin recomendaciones registradas para este momento."
-        
-        t_recom = Table([[Paragraph(recom_text, recom_style)]], colWidths=[545])
-        t_recom.hAlign = 'CENTER'
-        t_recom.setStyle(TableStyle([
-            ('BACKGROUND', (0,0), (-1,-1), colors.HexColor("#DBEAFE")), 
-            ('BOX', (0,0), (-1,-1), 1, colors.HexColor("#BFDBFE")), 
-            ('PADDING', (0,0), (-1,-1), 10), # Padding cómodo
-            ('VALIGN', (0,0), (-1,-1), 'MIDDLE')
-        ]))
-        elements.append(t_recom)
-        elements.append(Spacer(1, 30)) # Espacio ideal para sello y firma
-
-        # --- 5. FIRMAS ---
-        firmas_data = [
-            ["___________________________", "___________________________", "___________________________"],
-            ["Director(a)", "Sello", "Docente"]
-        ]
-        t_firmas = Table(firmas_data, colWidths=[184, 184, 184])
-        t_firmas.setStyle(TableStyle([
-            ('ALIGN', (0,0), (-1,-1), 'CENTER'),
-            ('FONTNAME', (0,0), (-1,-1), 'Helvetica-Bold'),
-            ('FONTSIZE', (0,0), (-1,-1), 9.5),
-            ('TEXTCOLOR', (0,0), (-1,-1), colors.HexColor("#475569")),
-            ('TOPPADDING', (0,1), (-1,1), 4), 
-        ]))
-        elements.append(t_firmas)
-
-        # --- CONSTRUIR EL PDF ---
         doc.build(elements)
         pdf_buffer.seek(0)
 
         nombre_descarga = f"Boletin_Momento{momento}_{nombre_alumno.replace(' ', '_')}.pdf"
-        
+
         return send_file(
             pdf_buffer,
             as_attachment=True,
             download_name=nombre_descarga,
             mimetype="application/pdf"
         )
-        
+
     except Exception as e:
         print(f"❌ Error al descargar boletín: {e}")
-        return jsonify({'success': False, 'message': 'Error interno al generar el boletín docx.'}), 500
+        return jsonify({'success': False, 'message': 'Error interno al generar el boletín PDF.'}), 500
+
+
+@app.route('/api/boletines/descargar-masivo/<seccion_id>/<momento>', methods=['GET'])
+@require_auth
+def descargar_boletines_masivo(seccion_id, momento):
+    """Genera y descarga en un solo PDF todas las boletas registradas de los alumnos de una sección para un momento."""
+    try:
+        # 1. Obtener estudiantes activos de la sección
+        res_asig = supabase.table("asignaciones_estudiantes") \
+            .select("hijo_id, hijos(nombre, apellidos)") \
+            .eq("seccion_id", seccion_id) \
+            .eq("estado", "cursando") \
+            .execute()
+
+        if not res_asig.data:
+            return jsonify({'success': False, 'message': 'No hay estudiantes matriculados en esta sección.'}), 404
+
+        estudiantes = []
+        for row in res_asig.data:
+            h_id = row.get('hijo_id')
+            h_info = row.get('hijos') or {}
+            if h_id:
+                estudiantes.append({
+                    'hijo_id': h_id,
+                    'nombre_completo': f"{h_info.get('nombre', '')} {h_info.get('apellidos', '')}".strip().lower()
+                })
+
+        hijos_ids = [e['hijo_id'] for e in estudiantes]
+        if not hijos_ids:
+            return jsonify({'success': False, 'message': 'No hay estudiantes válidos en esta sección.'}), 404
+
+        # 2. Filtrar solo los estudiantes que tienen boletín registrado en este momento
+        res_boletines = supabase.table("boletines") \
+            .select("hijo_id") \
+            .in_("hijo_id", hijos_ids) \
+            .eq("momento_pedagogico", str(momento)) \
+            .execute()
+
+        hijos_con_boletin = {b['hijo_id'] for b in (res_boletines.data or []) if b.get('hijo_id')}
+        estudiantes_con_boletin = sorted(
+            [e for e in estudiantes if e['hijo_id'] in hijos_con_boletin],
+            key=lambda e: e['nombre_completo']
+        )
+
+        if not estudiantes_con_boletin:
+            return jsonify({'success': False, 'message': 'No hay boletas registradas para este momento en la sección seleccionada.'}), 404
+
+        # 3. Construir un único PDF con salto de página entre cada boleta
+        all_elements = []
+        for idx, est in enumerate(estudiantes_con_boletin):
+            elements, _, err = _construir_elementos_boletin(est['hijo_id'], momento)
+            if err or not elements:
+                continue
+            if all_elements:
+                all_elements.append(PageBreak())
+            all_elements.extend(elements)
+
+        if not all_elements:
+            return jsonify({'success': False, 'message': 'No se pudieron generar las boletas registradas.'}), 500
+
+        pdf_buffer = io.BytesIO()
+        doc = SimpleDocTemplate(pdf_buffer, pagesize=portrait(letter),
+                                rightMargin=30, leftMargin=30, topMargin=15, bottomMargin=20)
+        doc.build(all_elements)
+        pdf_buffer.seek(0)
+
+        nombre_descarga = f"Boletas_Momento{momento}_Seccion.pdf"
+        return send_file(
+            pdf_buffer,
+            as_attachment=True,
+            download_name=nombre_descarga,
+            mimetype="application/pdf"
+        )
+
+    except Exception as e:
+        print(f"❌ Error al descargar boletines masivo: {e}")
+        return jsonify({'success': False, 'message': 'Error interno al generar las boletas.'}), 500
 
 
 # =======================================================

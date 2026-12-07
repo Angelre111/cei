@@ -12,6 +12,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const btnCargar = document.getElementById('btn-cargar-evaluacion');
     const btnGuardar = document.getElementById('btn-guardar-evaluacion');
     const btnDescargar = document.getElementById('btn-descargar-boletin');
+    const btnDescargarTodas = document.getElementById('btn-descargar-todas-boletas');
     
     const selBanco = document.getElementById('eval-banco-select');
     const btnInsertarFrase = document.getElementById('btn-insertar-frase');
@@ -54,6 +55,10 @@ document.addEventListener('DOMContentLoaded', () => {
     
     if (btnDescargar) {
         btnDescargar.addEventListener('click', descargarBoletinPDF);
+    }
+
+    if (btnDescargarTodas) {
+        btnDescargarTodas.addEventListener('click', descargarTodasBoletasPDF);
     }
 
     if (btnInsertarFrase && selBanco) {
@@ -345,6 +350,92 @@ function descargarBoletinPDF() {
         Swal.close();
         window.open(url, '_blank');
     }, 1000);
+}
+
+async function descargarTodasBoletasPDF() {
+    const momento = document.getElementById('eval-momento').value;
+    const seccionId = localStorage.getItem('seccion_activa_id');
+
+    if (!momento) {
+        Swal.fire({
+            icon: 'warning',
+            title: 'Momento no seleccionado',
+            text: 'Por favor seleccione un momento pedagógico primero.',
+            customClass: { popup: 'rounded-3xl' }
+        });
+        return;
+    }
+
+    if (!seccionId) {
+        Swal.fire({
+            icon: 'warning',
+            title: 'Sin sección activa',
+            text: 'No se encontró una sección activa seleccionada.',
+            customClass: { popup: 'rounded-3xl' }
+        });
+        return;
+    }
+
+    Swal.fire({
+        title: 'Generando Boletas...',
+        text: `Preparando todas las boletas registradas del Momento ${momento}`,
+        allowOutsideClick: false,
+        didOpen: () => { Swal.showLoading(); }
+    });
+
+    const token = localStorage.getItem('auth_token');
+    const baseUrl = typeof API_BASE_URL !== 'undefined' ? API_BASE_URL : 'http://127.0.0.1:5000';
+
+    try {
+        const res = await fetch(`${baseUrl}/api/boletines/descargar-masivo/${seccionId}/${momento}`, {
+            method: 'GET',
+            headers: { 'Authorization': `Bearer ${token}` }
+        });
+
+        if (res.ok) {
+            let filename = `Boletas_Momento${momento}_Seccion.pdf`;
+            const disposition = res.headers.get('Content-Disposition');
+            if (disposition && disposition.indexOf('attachment') !== -1) {
+                const matches = /filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/.exec(disposition);
+                if (matches != null && matches[1]) {
+                    filename = matches[1].replace(/['"]/g, '');
+                }
+            }
+
+            const blob = await res.blob();
+            const downloadUrl = window.URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = downloadUrl;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            window.URL.revokeObjectURL(downloadUrl);
+
+            Swal.fire({
+                title: '¡Descarga Lista!',
+                text: `Se descargaron las boletas registradas del Momento ${momento}.`,
+                icon: 'success',
+                confirmButtonColor: '#10B981',
+                customClass: { popup: 'rounded-3xl' }
+            });
+        } else {
+            let errMsg = 'No se pudieron generar las boletas.';
+            try {
+                const errData = await res.json();
+                if (errData && errData.message) errMsg = errData.message;
+            } catch (_) {}
+            Swal.fire({
+                icon: 'info',
+                title: 'Sin Boletas Disponibles',
+                text: errMsg,
+                customClass: { popup: 'rounded-3xl' }
+            });
+        }
+    } catch (err) {
+        console.error(err);
+        Swal.fire('Error', 'Problema de conexión con el servidor.', 'error');
+    }
 }
 
 async function abrirModalIndicadorIndividual() {
