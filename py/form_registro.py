@@ -4953,11 +4953,30 @@ def descargar_boletin(hijo_id, momento):
                 print(f"⚠️ Error procesando fecha del alumno {hijo_id}: {e}")
 
         
+        # Obtener datos del representante desde la tabla 'inscripciones'
         representante_nombre = "Desconocido"
-        if hijo.get('representante_id'):
-            res_rep = supabase.table("usuarios").select("nombres, apellidos").eq("id", hijo['representante_id']).single().execute()
+        res_insc = supabase.table("inscripciones") \
+            .select("nombre_madre, nombre_padre") \
+            .eq("hijo_id", hijo_id) \
+            .order("created_at", desc=True) \
+            .limit(1) \
+            .execute()
+        if res_insc.data:
+            insc = res_insc.data[0]
+            nombre_madre = (insc.get('nombre_madre') or '').strip()
+            nombre_padre = (insc.get('nombre_padre') or '').strip()
+            if nombre_madre:
+                representante_nombre = nombre_madre
+            elif nombre_padre:
+                representante_nombre = nombre_padre
+
+        # Fallback a 'usuarios' si no hay nombre en 'inscripciones'
+        if representante_nombre == "Desconocido" and hijo.get('representante_id'):
+            res_rep = supabase.table("usuarios").select("nombres, apellidos").eq("id", hijo['representante_id']).limit(1).execute()
             if res_rep.data:
-                representante_nombre = f"{res_rep.data.get('nombres', '')} {res_rep.data.get('apellidos', '')}".strip()
+                nombre_u = f"{res_rep.data[0].get('nombres', '')} {res_rep.data[0].get('apellidos', '')}".strip()
+                if nombre_u:
+                    representante_nombre = nombre_u
 
         # 2. Buscar la sección del estudiante
         res_asig = supabase.table("asignaciones_estudiantes") \
